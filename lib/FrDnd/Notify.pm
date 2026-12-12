@@ -8,7 +8,7 @@ use Exporter qw(import);
 use HTTP::Tiny;
 use File::Basename qw(dirname);
 
-our $VERSION = '1.0.0';
+our $VERSION = '1.0.1';
 our @EXPORT_OK = qw(notify);
 
 sub read_config {
@@ -36,6 +36,9 @@ sub notify {
 	my ($c, $why) = read_config($file);
 
 	return (0, $why) unless $c;
+	# HTTP::Tiny encodes form values to UTF-8 itself: text that is still UTF-8 bytes (a literal without "use utf8",
+	# output of a program) would be encoded twice and arrive as mojibake, so it is decoded to characters first
+	utf8::decode($text) unless utf8::is_utf8($text);
 	my $r = HTTP::Tiny->new(timeout => 30, verify_SSL => 1)->post_form(
 		"https://api.telegram.org/bot$c->{token}/sendMessage",
 		{ chat_id => $c->{chat_id}, text => $text, disable_web_page_preview => 'true' });
