@@ -4,11 +4,13 @@
 # what the file manager does on drop. Usage: test/run.sh PATCHED_FILE_ROLLER_SOURCE_TREE
 set -eu
 SRC=${1:?usage: test/run.sh PATCHED_FILE_ROLLER_SOURCE_TREE}
+[ -f "$SRC/src/fr-dnd-gvfs.c" ] || { echo "FAIL: no $SRC/src/fr-dnd-gvfs.c - give a source tree with the patch applied" >&2; exit 2; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/frdnd-test.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/data/d" && printf 'hello\n' > "$T/data/a.txt" && printf 'x\n' > "$T/data/d/b.txt"
 : > "$T/config.h"    # fr-dnd-gvfs.c includes the build's config.h; it needs nothing from it
-gcc -o "$T/dnd-test" "$(dirname "$0")/dnd-test.c" "$SRC/src/fr-dnd-gvfs.c" -I"$SRC/src" -I"$T" $(pkg-config --cflags --libs gtk4) 2>/dev/null
+gcc -o "$T/dnd-test" "$(dirname "$0")/dnd-test.c" "$SRC/src/fr-dnd-gvfs.c" -I"$SRC/src" -I"$T" $(pkg-config --cflags --libs gtk4) 2> "$T/cc.log" \
+	|| { echo "FAIL: the test does not compile:" >&2; sed "s/^/  /" "$T/cc.log" >&2; exit 2; }
 (cd "$T/data" && zip -qr ../t.zip a.txt d && tar czf ../t.tar.gz a.txt d && { ! command -v 7z >/dev/null || 7z a -bd -bso0 ../t.7z a.txt d; })
 rc=0
 for a in "$T"/t.zip "$T"/t.tar.gz "$T"/t.7z; do
