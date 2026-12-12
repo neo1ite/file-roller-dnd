@@ -1,0 +1,10 @@
+[Unit]
+Description=file-roller-dnd: daily check for Ubuntu updates of File Roller and GVFS
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,612 @@
+Description: drag files out of the archive again, extracting on drop
+ The GTK4 port left the file list without a drag source (the old one used
+ XDS, an X11-only protocol). Here the archive is mounted with the GVFS
+ archive backend (archive://) when it is listed, and a drag offers the
+ locations of the selected entries inside that mount as a file list and as
+ text/uri-list. The drop target reads only these locations while the pointer
+ is over it and copies the files itself when the button is released, so the
+ extraction happens on the drop, with the file manager's progress and
+ conflict dialogs. The selection made before the press is kept for the drag
+ (the tree view selects only the clicked row on press). Encrypted entries and
+ archives the GVFS backend cannot open are refused with a message pointing
+ to Extract.
+Bug: https://gitlab.gnome.org/GNOME/file-roller/-/issues/4
+Forwarded: no
+Last-Update: 2026-12-12
+---
+--- a/src/fr-window.c
++++ b/src/fr-window.c
+@@ -51,6 +51,7 @@
+ #include "gtk-utils.h"
+ #include "open-file.h"
+ #include "typedefs.h"
++#include "fr-dnd-gvfs.h"
+ 
+ #define LAST_OUTPUT_SCHEMA_NAME "LastOutput"
+ #define MAX_HISTORY_LEN 5
+@@ -301,6 +302,8 @@
+ 	GFile            *drag_destination_folder;
+ 	char             *drag_base_dir;
+ 	GError           *drag_error;
++	FrDndMount       *dnd_mount;             /* the archive mounted through GVFS: drag out (fr-dnd-gvfs.c) */
++	GList            *dnd_press_rows;        /* rows selected when the button went down (GtkTreePath) */
+ 	GList            *drag_file_list;        /* the list of files we are
+ 						  * dragging*/
+ 	gboolean	  dnd_extract_is_running;
+@@ -463,6 +466,10 @@
+ fr_window_free_private_data (FrWindow *window)
+ {
+ 	FrWindowPrivate *private = fr_window_get_instance_private (window);
++	fr_dnd_mount_free (private->dnd_mount);
++	private->dnd_mount = NULL;
++	g_list_free_full (private->dnd_press_rows, (GDestroyNotify) gtk_tree_path_free);
++	private->dnd_press_rows = NULL;
+ 	if (private->activity_timeout_handle != 0) {
+ 		g_source_remove (private->activity_timeout_handle);
+ 		private->activity_timeout_handle = 0;
+@@ -823,6 +830,8 @@
+ 	private->compression = FR_COMPRESSION_NORMAL;
+ 	private->window_group = gtk_window_group_new ();
+ 	private->populating_file_list = FALSE;
++	private->dnd_mount = fr_dnd_mount_new ();
++	private->dnd_press_rows = NULL;
+ 	private->named_dialogs = g_hash_table_new (g_str_hash, g_str_equal);
+ 
+ 	gtk_window_group_add_window (private->window_group, GTK_WINDOW (window));
+@@ -2901,6 +2910,9 @@
+ 		if (! is_temp_dir)
+ 			fr_window_add_to_recent_list (window, private->archive_file);
+ 
++		/* drag out: mount (again) what was just listed */
++		fr_dnd_mount_set_archive (private->dnd_mount, private->archive_file);
++
+ 		fr_window_update_history (window);
+ 		fr_window_update_title (window);
+ 		fr_window_go_to_location (window, fr_window_get_current_location (window), TRUE);
+@@ -3336,6 +3348,149 @@
+ }
+ 
+ 
++/* -- drag out of the archive (GVFS archive:// mount, fr-dnd-gvfs.c) -- */
++
++
++/* Path inside the archive of a row of the file list: a folder shown in the
++ * "view as folder" mode stands for a deeper entry (list_dir), so its path is
++ * the current location + its name; anything else has its own full path. */
++static char *
++dnd_path_of_file_data (FrWindow   *window,
++		       FrFileData *fdata)
++{
++	if (fdata->list_dir)
++		return g_strconcat (fr_window_get_current_location (window), fdata->list_name, "/", NULL);
++
++	return g_strdup (fdata->full_path);
++}
++
++
++static gboolean
++dnd_show_error (gpointer user_data)
++{
++	GObject *window = user_data;
++	char    *message = g_object_get_data (window, "fr-dnd-error");
++
++	_gtk_error_dialog_run (GTK_WINDOW (window), _("Could not drag the files out of the archive"), "%s", message);
++	g_object_set_data (window, "fr-dnd-error", NULL);
++	g_object_unref (window);
++
++	return G_SOURCE_REMOVE;
++}
++
++
++/* the dialog after the drag is refused - not from inside the "prepare" handler */
++static void
++dnd_refuse (FrWindow   *window,
++	    const char *message)
++{
++	g_object_set_data_full (G_OBJECT (window), "fr-dnd-error", g_strdup (message), g_free);
++	g_idle_add (dnd_show_error, g_object_ref (window));
++}
++
++
++static GdkContentProvider *
++file_list_drag_prepare_cb (GtkDragSource *source,
++			   double         x,
++			   double         y,
++			   gpointer       user_data)
++{
++	FrWindow         *window = user_data;
++	FrWindowPrivate  *private = fr_window_get_instance_private (window);
++	GtkTreeView      *tree_view = GTK_TREE_VIEW (private->list_view);
++	GtkTreeSelection *selection = gtk_tree_view_get_selection (tree_view);
++	GtkTreePath      *path = NULL;
++	GtkTreeIter       iter;
++	GList            *rows, *scan, *paths = NULL;
++	gboolean          encrypted = FALSE;
++	int               bx, by;
++	GFile            *root;
++	GError           *error = NULL;
++	GdkContentProvider *content;
++
++	if (window->archive == NULL || ! private->archive_present)
++		return NULL;
++
++	gtk_tree_view_convert_widget_to_bin_window_coords (tree_view, (int) x, (int) y, &bx, &by);
++	if (! gtk_tree_view_get_path_at_pos (tree_view, bx, by, &path, NULL, NULL, NULL))
++		return NULL;    /* not on a row: the tree view's own rubber band */
++
++	/* the drag started on a row of the selection the press found: drag all of it */
++	if (g_list_length (private->dnd_press_rows) > 1
++	    && g_list_find_custom (private->dnd_press_rows, path, (GCompareFunc) gtk_tree_path_compare) != NULL)
++	{
++		gtk_tree_selection_unselect_all (selection);
++		for (scan = private->dnd_press_rows; scan; scan = scan->next)
++			gtk_tree_selection_select_path (selection, scan->data);
++	}
++	else if (! gtk_tree_selection_path_is_selected (selection, path)) {
++		gtk_tree_selection_unselect_all (selection);
++		gtk_tree_selection_select_path (selection, path);
++	}
++	gtk_tree_path_free (path);
++
++	rows = gtk_tree_selection_get_selected_rows (selection, NULL);
++	for (scan = rows; scan; scan = scan->next) {
++		FrFileData *fdata = NULL;
++
++		if (! gtk_tree_model_get_iter (GTK_TREE_MODEL (private->list_store), &iter, scan->data))
++			continue;
++		gtk_tree_model_get (GTK_TREE_MODEL (private->list_store), &iter, COLUMN_FILE_DATA, &fdata, -1);
++		if (fdata == NULL)
++			continue;
++		if (fdata->encrypted)
++			encrypted = TRUE;
++		paths = g_list_prepend (paths, dnd_path_of_file_data (window, fdata));
++	}
++	g_list_free_full (rows, (GDestroyNotify) gtk_tree_path_free);
++	paths = g_list_reverse (paths);
++
++	if (paths == NULL)
++		return NULL;
++	if (encrypted) {
++		/* the GVFS archive backend has no way to ask for a password */
++		dnd_refuse (window, _("The selection contains encrypted files: use Extract to extract them."));
++		g_list_free_full (paths, g_free);
++		return NULL;
++	}
++
++	root = fr_dnd_mount_get_root (private->dnd_mount, &error);
++	if (root == NULL) {
++		char *message = g_strdup_printf (_("The archive cannot be opened as a folder (%s): use Extract to extract the files."), error->message);
++		dnd_refuse (window, message);
++		g_free (message);
++		g_clear_error (&error);
++		g_list_free_full (paths, g_free);
++		return NULL;
++	}
++
++	content = fr_dnd_content_for_paths (root, paths);
++	g_object_set_data (G_OBJECT (source), "fr-dnd-count", GINT_TO_POINTER (g_list_length (paths)));
++	g_object_unref (root);
++	g_list_free_full (paths, g_free);
++
++	return content;
++}
++
++
++static void
++file_list_drag_begin_cb (GtkDragSource *source,
++			 GdkDrag       *drag,
++			 gpointer       user_data)
++{
++	FrWindow         *window = user_data;
++	int               n = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (source), "fr-dnd-count"));
++	GtkIconTheme     *theme = gtk_icon_theme_get_for_display (gtk_widget_get_display (GTK_WIDGET (window)));
++	GtkIconPaintable *icon;
++
++	icon = gtk_icon_theme_lookup_icon (theme, (n > 1) ? "edit-copy" : "text-x-generic", NULL, 32,
++					   gtk_widget_get_scale_factor (GTK_WIDGET (window)),
++					   gtk_widget_get_direction (GTK_WIDGET (window)), 0);
++	gtk_drag_source_set_icon (source, GDK_PAINTABLE (icon), 0, 0);
++	g_object_unref (icon);
++}
++
++
+ static FrFileData *
+ fr_window_get_selected_item_from_file_list (FrWindow *window)
+ {
+@@ -3478,6 +3633,13 @@
+ 	if (selection == NULL)
+ 		return;
+ 
++	/* the tree view selects only the clicked row on the press, before a drag can
++	 * start; the drag restores the selection taken here (file_list_drag_prepare_cb) */
++	if ((n_press == 1) && (button == GDK_BUTTON_PRIMARY)) {
++		g_list_free_full (private->dnd_press_rows, (GDestroyNotify) gtk_tree_path_free);
++		private->dnd_press_rows = gtk_tree_selection_get_selected_rows (selection, NULL);
++	}
++
+ 	if ((n_press == 1) && (button == GDK_BUTTON_SECONDARY)) {
+ 		GtkTreePath *path;
+ 		GtkTreeIter  iter;
+@@ -4717,6 +4879,12 @@
+ 			  window);
+ 	gtk_widget_add_controller (GTK_WIDGET (private->list_view), GTK_EVENT_CONTROLLER (gesture_click));
+ 
++	GtkDragSource *drag_source = gtk_drag_source_new ();
++	gtk_drag_source_set_actions (drag_source, GDK_ACTION_COPY);
++	g_signal_connect (drag_source, "prepare", G_CALLBACK (file_list_drag_prepare_cb), window);
++	g_signal_connect (drag_source, "drag-begin", G_CALLBACK (file_list_drag_begin_cb), window);
++	gtk_widget_add_controller (GTK_WIDGET (private->list_view), GTK_EVENT_CONTROLLER (drag_source));
++
+ 	/*g_signal_connect (GTK_TREE_VIEW (private->list_view),
+ 			  "motion_notify_event",
+ 			  G_CALLBACK (file_motion_notify_callback),
+@@ -5202,6 +5370,7 @@
+ 
+ 	fr_window_free_open_files (window);
+ 
++	fr_dnd_mount_set_archive (private->dnd_mount, NULL);
+ 	fr_window_set_password (window, NULL);
+ 	fr_window_set_volume_size (window, 0);
+ 	fr_window_history_clear (window);
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -36,6 +36,7 @@
+   'fr-command-zip.c',
+   'fr-command-zoo.c',
+   'fr-error.c',
++  'fr-dnd-gvfs.c',
+   'fr-file-data.c',
+   'fr-file-selector-dialog.c',
+   'fr-init.c',
+--- a/src/fr-dnd-gvfs.c
++++ b/src/fr-dnd-gvfs.c
+@@ -0,0 +1,311 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: t; c-basic-offset: 8 -*- */
++
++/*
++ *  File-Roller
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ */
++
++#include <config.h>
++#include <string.h>
++#include "fr-dnd-gvfs.h"
++
++
++/* How long a drag waits for a mount that is still in progress (it starts
++ * when the archive is listed, so it is normally ready long before). */
++#define MOUNT_WAIT_US (5 * G_USEC_PER_SEC)
++
++
++typedef struct {
++	FrDndMount *owner;    /* NULL once the owner is gone or moved on */
++	GFile      *root;
++} MountJob;
++
++
++typedef struct {
++	FrDndMount *owner;        /* NULL once the owner is gone or moved on */
++	GFile      *next_root;    /* mount this one when the unmount is done */
++} UnmountJob;
++
++
++struct _FrDndMount {
++	GFile    *archive;
++	GFile    *root;
++	gboolean  mounted_by_us;
++	gboolean  pending;
++	GError   *error;
++	MountJob   *job;        /* the mount in progress */
++	UnmountJob *ujob;       /* the unmount in progress, before a new mount */
++};
++
++
++/* archive://<archive URI escaped twice>/ - the canonical form gvfsd-archive
++ * reports for its mounts, so that an existing mount is found as well. */
++static GFile *
++archive_root_for (GFile *archive)
++{
++	g_autofree char *uri = g_file_get_uri (archive);
++	g_autofree char *once = g_uri_escape_string (uri, NULL, FALSE);
++	g_autofree char *twice = g_uri_escape_string (once, NULL, FALSE);
++	g_autofree char *root = g_strconcat ("archive://", twice, "/", NULL);
++
++	return g_file_new_for_uri (root);
++}
++
++
++static gboolean
++is_mounted (GFile *root)
++{
++	g_autoptr(GMount) mount = g_file_find_enclosing_mount (root, NULL, NULL);
++
++	return mount != NULL;
++}
++
++
++static void
++mount_ready_cb (GObject      *source,
++		GAsyncResult *result,
++		gpointer      user_data)
++{
++	MountJob   *job = user_data;
++	FrDndMount *self = job->owner;
++	GError     *error = NULL;
++
++	if (! g_file_mount_enclosing_volume_finish (G_FILE (source), result, &error)
++	    && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_ALREADY_MOUNTED))
++		g_clear_error (&error);
++
++	if (self != NULL) {
++		self->pending = FALSE;
++		self->job = NULL;
++		if (error == NULL)
++			self->mounted_by_us = TRUE;
++		else
++			self->error = g_error_copy (error);
++	}
++	else if (error == NULL) {
++		/* the owner went away while mounting: do not leave the mount behind */
++		g_autoptr(GMount) mount = g_file_find_enclosing_mount (job->root, NULL, NULL);
++		if (mount != NULL)
++			g_mount_unmount_with_operation (mount, G_MOUNT_UNMOUNT_NONE, NULL, NULL, NULL, NULL);
++	}
++
++	g_clear_error (&error);
++	g_object_unref (job->root);
++	g_free (job);
++}
++
++
++static void
++start_mount (FrDndMount *self)
++{
++	MountJob *job;
++
++	g_clear_error (&self->error);
++	self->mounted_by_us = FALSE;
++
++	if (is_mounted (self->root)) {    /* mounted by someone else: use it, leave it */
++		self->pending = FALSE;
++		return;
++	}
++
++	job = g_new0 (MountJob, 1);
++	job->owner = self;
++	job->root = g_object_ref (self->root);
++	self->job = job;
++	self->pending = TRUE;
++	g_file_mount_enclosing_volume (self->root, G_MOUNT_MOUNT_NONE, NULL, NULL, mount_ready_cb, job);
++}
++
++
++static void
++unmount_done_cb (GObject      *source,
++		 GAsyncResult *result,
++		 gpointer      user_data)
++{
++	UnmountJob *job = user_data;
++
++	/* a failure (busy: a copy still reads from it) leaves the old mount; the
++	 * next mount is a different location or replaces nothing, so go on */
++	g_mount_unmount_with_operation_finish (G_MOUNT (source), result, NULL);
++	if (job->owner != NULL) {
++		job->owner->ujob = NULL;
++		if (job->owner->root != NULL && job->next_root != NULL && g_file_equal (job->owner->root, job->next_root))
++			start_mount (job->owner);
++		else
++			job->owner->pending = FALSE;
++	}
++	g_clear_object (&job->next_root);
++	g_free (job);
++}
++
++
++static void
++unmount_ours (FrDndMount *self,
++	      gboolean    then_mount)
++{
++	g_autoptr(GMount) mount = NULL;
++
++	if (self->job != NULL) {    /* a mount still in progress: its callback cleans up */
++		self->job->owner = NULL;
++		self->job = NULL;
++	}
++	if (self->ujob != NULL) {    /* an unmount still in progress: it will not mount for us */
++		self->ujob->owner = NULL;
++		self->ujob = NULL;
++	}
++	self->pending = FALSE;
++
++	if (self->mounted_by_us && self->root != NULL)
++		mount = g_file_find_enclosing_mount (self->root, NULL, NULL);
++	self->mounted_by_us = FALSE;
++
++	if (mount == NULL) {
++		if (then_mount)
++			start_mount (self);
++		return;
++	}
++
++	UnmountJob *job = g_new0 (UnmountJob, 1);
++	job->owner = then_mount ? self : NULL;
++	job->next_root = then_mount ? g_object_ref (self->root) : NULL;
++	self->ujob = then_mount ? job : NULL;
++	self->pending = then_mount;
++	g_mount_unmount_with_operation (mount, G_MOUNT_UNMOUNT_NONE, NULL, NULL, unmount_done_cb, job);
++}
++
++
++FrDndMount *
++fr_dnd_mount_new (void)
++{
++	return g_new0 (FrDndMount, 1);
++}
++
++
++void
++fr_dnd_mount_free (FrDndMount *self)
++{
++	if (self == NULL)
++		return;
++	unmount_ours (self, FALSE);
++	g_clear_object (&self->archive);
++	g_clear_object (&self->root);
++	g_clear_error (&self->error);
++	g_free (self);
++}
++
++
++/* The archive was listed (opened, or changed and listed again): the mount of
++ * the previous listing is dropped - gvfsd-archive reads the archive once, so
++ * after a change it would show the old content - and a new one is started.
++ * NULL: the archive was closed. */
++void
++fr_dnd_mount_set_archive (FrDndMount *self,
++			  GFile      *archive)
++{
++	g_return_if_fail (self != NULL);
++
++	g_clear_error (&self->error);
++	if (archive != NULL && self->archive != NULL && g_file_equal (archive, self->archive)) {
++		/* the same archive listed again: mount it again only after the old
++		 * mount is gone, otherwise the new mount would find the old one */
++		unmount_ours (self, TRUE);
++		return;
++	}
++
++	unmount_ours (self, FALSE);
++	g_clear_object (&self->archive);
++	g_clear_object (&self->root);
++	if (archive == NULL)
++		return;
++
++	self->archive = g_object_ref (archive);
++	self->root = archive_root_for (archive);
++	start_mount (self);
++}
++
++
++/* The mount root, waiting up to MOUNT_WAIT_US for a mount in progress.
++ * NULL with an error when there is no archive or it cannot be mounted. */
++GFile *
++fr_dnd_mount_get_root (FrDndMount  *self,
++		       GError     **error)
++{
++	gint64 deadline;
++
++	g_return_val_if_fail (self != NULL, NULL);
++
++	if (self->root == NULL) {
++		g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no archive");
++		return NULL;
++	}
++
++	deadline = g_get_monotonic_time () + MOUNT_WAIT_US;
++	while (self->pending && g_get_monotonic_time () < deadline) {
++		if (! g_main_context_iteration (NULL, FALSE))
++			g_usleep (10000);
++	}
++
++	if (self->pending) {
++		g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "the archive is still being mounted");
++		return NULL;
++	}
++	if (self->error != NULL) {
++		g_propagate_error (error, g_error_copy (self->error));
++		return NULL;
++	}
++	if (! self->mounted_by_us && ! is_mounted (self->root)) {    /* unmounted from outside: mount again */
++		start_mount (self);
++		return fr_dnd_mount_get_root (self, error);
++	}
++
++	return g_object_ref (self->root);
++}
++
++
++/* Paths inside the archive ("/dir/file", "dir/" for a folder) -> the
++ * locations of these entries in the mount, as a file list and as
++ * text/uri-list for targets that take only text. */
++GdkContentProvider *
++fr_dnd_content_for_paths (GFile *root,
++			  GList *paths)
++{
++	GSList             *files = NULL;
++	GString            *uris = g_string_new (NULL);
++	GdkFileList        *file_list;
++	GdkContentProvider *providers[2];
++	GList              *scan;
++
++	for (scan = paths; scan != NULL; scan = scan->next) {
++		const char      *path = scan->data;
++		g_autofree char *rel = NULL;
++		GFile           *file;
++		g_autofree char *uri = NULL;
++
++		while (*path == '/')
++			path++;
++		rel = g_strdup (path);
++		while (*rel != '\0' && rel[strlen (rel) - 1] == '/')
++			rel[strlen (rel) - 1] = '\0';
++		if (*rel == '\0')
++			continue;
++
++		file = g_file_resolve_relative_path (root, rel);
++		uri = g_file_get_uri (file);
++		g_string_append_printf (uris, "%s\r\n", uri);
++		files = g_slist_prepend (files, file);
++	}
++	files = g_slist_reverse (files);
++
++	file_list = gdk_file_list_new_from_list (files);
++	providers[0] = gdk_content_provider_new_typed (GDK_TYPE_FILE_LIST, file_list);
++	providers[1] = gdk_content_provider_new_for_bytes ("text/uri-list", g_string_free_to_bytes (uris));
++
++	g_boxed_free (GDK_TYPE_FILE_LIST, file_list);
++	g_slist_free_full (files, g_object_unref);
++
++	return gdk_content_provider_new_union (providers, 2);
++}
+--- a/src/fr-dnd-gvfs.h
++++ b/src/fr-dnd-gvfs.h
+@@ -0,0 +1,35 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: t; c-basic-offset: 8 -*- */
++
++/*
++ *  File-Roller
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ */
++
++/* Drag and drop out of the archive through GVFS: the archive is mounted with
++ * the archive:// backend (gvfsd-archive) and the drag offers the locations
++ * of the selected files inside the mount.  The drop target reads only these
++ * locations while the pointer moves over it, and copies the files itself
++ * when the button is released, so the extraction happens on the drop, with
++ * the file manager's own progress and conflict dialogs. */
++
++#ifndef FR_DND_GVFS_H
++#define FR_DND_GVFS_H
++
++#include <gtk/gtk.h>
++
++typedef struct _FrDndMount FrDndMount;
++
++FrDndMount *         fr_dnd_mount_new         (void);
++void                 fr_dnd_mount_free        (FrDndMount  *self);
++void                 fr_dnd_mount_set_archive (FrDndMount  *self,
++					       GFile       *archive);
++GFile *              fr_dnd_mount_get_root    (FrDndMount  *self,
++					       GError     **error);
++GdkContentProvider * fr_dnd_content_for_paths (GFile       *root,
++					       GList       *paths);
++
++#endif /* FR_DND_GVFS_H */

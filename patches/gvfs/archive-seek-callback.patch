@@ -1,0 +1,81 @@
+Description: archive backend: let libarchive seek (7z and other formats)
+ Formats such as 7z keep their index at the end of the file, and libarchive
+ needs a seek callback to read them; without one the mount fails with
+ "Current client reader does not support seeking a device". The archive
+ stream is a GSeekable, so a seek callback is added and the callbacks are
+ set one by one (archive_read_open2 has no seek callback).
+Forwarded: no
+Last-Update: 2026-12-12
+---
+--- a/daemon/gvfsbackendarchive.c
++++ b/daemon/gvfsbackendarchive.c
+@@ -143,6 +143,49 @@
+   return request;
+ }
+ 
++/* Random access for the formats that need it: 7z keeps its index at the end of
++ * the file, so libarchive must be able to seek; without this callback it
++ * refuses with "Current client reader does not support seeking a device". */
++static int64_t
++gvfs_archive_seek (struct archive *archive,
++                   void           *data,
++                   int64_t         offset,
++                   int             whence)
++{
++  GVfsArchive *d = data;
++  GSeekType type;
++
++  if (!g_seekable_can_seek (G_SEEKABLE (d->stream)))
++    return ARCHIVE_FATAL;
++
++  switch (whence)
++    {
++    case SEEK_SET:
++      type = G_SEEK_SET;
++      break;
++    case SEEK_CUR:
++      type = G_SEEK_CUR;
++      break;
++    case SEEK_END:
++      type = G_SEEK_END;
++      break;
++    default:
++      return ARCHIVE_FATAL;
++    }
++
++  if (!g_seekable_seek (G_SEEKABLE (d->stream),
++                        offset,
++                        type,
++                        d->job->cancellable,
++                        &d->error))
++    return ARCHIVE_FATAL;
++
++  g_debug ("SEEK %d whence %d -> %d\n", (int) offset, whence,
++      (int) g_seekable_tell (G_SEEKABLE (d->stream)));
++
++  return g_seekable_tell (G_SEEKABLE (d->stream));
++}
++
+ static int
+ gvfs_archive_close (struct archive *archive,
+ 	      void *data)
+@@ -220,12 +263,13 @@
+   d->archive = archive_read_new ();
+   archive_read_support_filter_all (d->archive);
+   archive_read_support_format_all (d->archive);
+-  archive_read_open2 (d->archive,
+-		      d,
+-		      gvfs_archive_open,
+-		      gvfs_archive_read,
+-		      gvfs_archive_skip,
+-		      gvfs_archive_close);
++  archive_read_set_callback_data (d->archive, d);
++  archive_read_set_open_callback (d->archive, gvfs_archive_open);
++  archive_read_set_read_callback (d->archive, gvfs_archive_read);
++  archive_read_set_skip_callback (d->archive, gvfs_archive_skip);
++  archive_read_set_seek_callback (d->archive, gvfs_archive_seek);
++  archive_read_set_close_callback (d->archive, gvfs_archive_close);
++  archive_read_open1 (d->archive);
+ 
+   return d;
+ }

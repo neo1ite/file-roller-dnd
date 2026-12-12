@@ -1,0 +1,9 @@
+[Unit]
+Description=file-roller-dnd: rebuild patched File Roller and GVFS when Ubuntu updates them
+After=network-online.target
+
+[Service]
+Type=oneshot
+# FRDND_WORKDIR and FRDND_TELEGRAM can be set here (Environment=...) - see frdnd.pl --help
+ExecStart=%h/.local/share/file-roller-dnd/repo/bin/frdnd.pl watch
+Nice=10
